@@ -70,6 +70,7 @@ class Investigation:
             "window": [str(self.plan.window_start), str(self.plan.window_end)],
             "total_baseline_daily": self.analysis.total_baseline_daily,
             "total_window_daily": self.analysis.total_window_daily,
+            "seasonal_baseline": self.analysis.seasonal_baseline,
             "drivers": [d.to_dict() for d in self.analysis.drivers],
             "root_cause": self.root_cause,
             "answer": self.answer,
@@ -119,7 +120,7 @@ class CostInvestigator:
 
     # ---------------------------------------------------------------- stages
     def _plan(self, question: str, who: Requester) -> QueryPlan:
-        p = plan(question, self.today, sorted(self.cur["team"].unique()))
+        p = plan(question, self.today, sorted(t for t in self.cur["team"].dropna().unique() if str(t).strip()))
         if who.role == "engineer":
             if p.team and p.team != who.team:
                 raise AccessDenied(f"engineers on '{who.team}' cannot view cost data for '{p.team}'")
@@ -133,12 +134,16 @@ class CostInvestigator:
             return self.store.search(vec, Filter(role=who.role), self.k)
         ut = _strip_region(top.usage_type)
         query = f"{question}\n{top.service} {ut} {ut.replace(':', ' ').replace('-', ' ')} {top.resource_id}"
+        # an untagged driver is a tagging problem first: whoever owns it has to be found before the usage pattern matters
+        target = "untagged" if top.untagged else ut
+        if top.untagged:
+            query += "\nuntagged resource, no team cost allocation tag, unknown owner"
         vec = self.embedder.embed([query])[0]
         hits = self.store.search(vec, Filter(role=who.role, service=top.service), self.k * 3)
         # rerank: boost runbooks whose usage-type pattern matches the top driver
         for h in hits:
             pattern = h.chunk.metadata.get("usage_type_pattern", "")
-            if pattern and pattern.lower() in ut.lower():
+            if pattern and pattern.lower() in target.lower():
                 h.score += 0.5
         hits.sort(key=lambda h: -h.score)
         return hits[: self.k]
@@ -155,16 +160,20 @@ class CostInvestigator:
         if top is None:
             return "No cost increase was found for this scope and window.", []
         new = ", new resource first seen " + top.first_seen if top.new_resource else ""
+        seasonal = " Baseline matched by weekday because this scope has a weekly spend pattern." if analysis.seasonal_baseline else ""
         lines = [
             f"Daily spend went from ${analysis.total_baseline_daily:,.2f} to ${analysis.total_window_daily:,.2f} "
-            f"(+${analysis.total_delta_daily:,.2f}/day).",
+            f"(+${analysis.total_delta_daily:,.2f}/day).{seasonal}",
             f"The largest driver is {top.service} `{top.usage_type}` on `{top.resource_id}` in {top.region}: "
             f"${top.baseline_daily:,.2f} -> ${top.window_daily:,.2f} per day (+${top.delta_daily:,.2f}"
             + (f"{new})." if top.new_resource else f", {top.zscore} std devs above baseline)."),
         ]
+        if top.untagged:
+            lines.append("This resource has no `team` tag; it was attributed to the team through the account it is billed to.")
         minor = [d for d in analysis.drivers[1:3] if d.delta_daily >= 1]
         if minor:
-            others = ", ".join(f"{d.service} {_strip_region(d.usage_type)} (+${d.delta_daily:,.0f}/day)" for d in minor)
+            others = ", ".join(f"{d.service} {_strip_region(d.usage_type)} (+${d.delta_daily:,.0f}/day"
+                               + (", one-off spike that already reverted)" if d.transient else ")") for d in minor)
             lines.append(f"Smaller contributors: {others}.")
         if root:
             title = next(h.chunk.title for h in hits if h.chunk.metadata.get("category") == root)

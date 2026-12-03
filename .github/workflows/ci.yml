@@ -28,7 +28,7 @@ jobs:
       - run: pytest -q
       - name: Run evaluation
         run: |
-          python -m evaluation.run_eval --out eval-out/results
+          python -m evaluation.run_eval --out eval-out/results --check
           python -m evaluation.run_eval --retrieval-mode question --out eval-out/baseline
           cat eval-out/results.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

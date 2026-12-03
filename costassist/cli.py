@@ -8,7 +8,7 @@ import sys
 import pandas as pd
 
 from .pipeline import AccessDenied, CostInvestigator, Requester
-from .scenarios import all_scenarios, build_scenario
+from .scenarios import all_scenarios, scenario_by_id
 
 
 def load_cur(path: str) -> pd.DataFrame:
@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     inv.add_argument("question", nargs="?")
     src = inv.add_mutually_exclusive_group(required=True)
     src.add_argument("--cur", help="CSV or Parquet with CUR-style columns")
-    src.add_argument("--scenario", help="built-in scenario id, e.g. S07 (uses its question if none is given)")
+    src.add_argument("--scenario", help="built-in scenario id, e.g. S07 or H03 (uses its question if none is given)")
     inv.add_argument("--role", default="engineer", choices=["engineer", "finance", "admin"])
     inv.add_argument("--team", help="caller's team (required for engineers)")
     inv.add_argument("--json", action="store_true")
@@ -38,22 +38,23 @@ def main(argv: list[str] | None = None) -> int:
     exp.add_argument("scenario")
     exp.add_argument("-o", "--output", required=True)
 
-    sub.add_parser("scenarios", help="list built-in scenarios")
+    lst = sub.add_parser("scenarios", help="list built-in scenarios")
+    lst.add_argument("--tier", choices=["clean", "hard"], help="only this tier")
     args = ap.parse_args(argv)
 
     if args.cmd == "scenarios":
-        for sc, _ in all_scenarios():
-            print(f"{sc.id}  {sc.team:<14} {sc.category:<28} {sc.question}")
+        for sc, _ in all_scenarios(tier=args.tier):
+            print(f"{sc.id}  {sc.tier:<5} {sc.team:<14} {sc.category:<28} {sc.question}")
         return 0
 
     if args.cmd == "export-scenario":
-        _, df = build_scenario(int(args.scenario.lstrip("S")) - 1)
+        _, df = scenario_by_id(args.scenario)
         df.to_csv(args.output, index=False)
         print(f"wrote {len(df)} rows to {args.output}", file=sys.stderr)
         return 0
 
     if args.scenario:
-        sc, df = build_scenario(int(args.scenario.lstrip("S")) - 1)
+        sc, df = scenario_by_id(args.scenario)
         question = args.question or sc.question
         team = args.team or (sc.team if args.role == "engineer" else None)
     else:

@@ -33,7 +33,7 @@ Recommended actions:
 ```mermaid
 flowchart LR
     Q[Question + caller role/team] --> P[1. Plan<br/>team, service, time window]
-    P --> A[2. Cost analysis<br/>pandas over CUR:<br/>window vs baseline,<br/>drivers ranked by $ x z-score]
+    P --> A[2. Cost analysis<br/>pandas over CUR:<br/>window vs weekday-matched baseline,<br/>drivers ranked by sustained $/day x z-score,<br/>untagged cost split out]
     CUR[(Cost & Usage data)] --> A
     A --> R[3. Retrieval<br/>query built from top driver<br/>Qdrant filter: allowed_roles + service<br/>rerank by usage-type match]
     KB[(Runbooks in Qdrant)] --> R
@@ -59,29 +59,47 @@ shows the difference.
 
 ## Evaluation
 
-`python -m evaluation.run_eval` runs 30 labelled scenarios (10 anomaly types x 3 variants with different teams,
-regions, windows and magnitudes). Each scenario also injects **decoy growth** in an unrelated service so the analysis has
-to rank drivers rather than pick whatever went up.
+`python -m evaluation.run_eval` runs 50 labelled scenarios in two tiers:
+
+- **clean** (S01-S30): 10 anomaly types x 3 variants with different teams, regions, windows and magnitudes. Each one is a
+  step change plus **decoy growth** in an unrelated service, so the analysis has to rank drivers rather than pick whatever
+  went up.
+- **hard** (H01-H20): 5 kinds x 4 variants built to break the step-change assumption: a **gradual ramp** over 5-7 days;
+  **two concurrent anomalies** where the labelled one is bigger in $/day but the other is a far bigger percentage jump;
+  strong **weekday/weekend seasonality** in the team's baseline with a window that lands on the busy days; an anomaly
+  hidden in **untagged rows** (no `team` tag, billed to the team's account) where the tagging runbook is the right answer;
+  and a **one-day spike that already reverted** next to a smaller increase that is still going.
 
 Results with the default offline configuration (hashing embedder, in-memory store, template synthesizer), as an
-engineer (full table: [`evaluation/results.md`](evaluation/results.md)):
+engineer. Full tables: [`evaluation/results.md`](evaluation/results.md) (multi-stage) and
+[`evaluation/results_baseline.md`](evaluation/results_baseline.md) (single-stage, `--retrieval-mode question`).
 
-| Metric | Multi-stage (default) | Single-stage baseline (`--retrieval-mode question`) |
-|---|---|---|
-| Root-cause accuracy | 1.00 | 0.13 |
-| Top driver identified | 1.00 | 1.00 |
-| Retrieval hit@1 / hit@3 | 1.00 / 1.00 | 0.13 / 0.47 |
-| MRR | 1.00 | 0.27 |
-| Latency p50 / p95 | ~15 ms / ~20 ms | ~15 ms / ~21 ms |
-| Role isolation violations | **0** | 0 |
-| Cross-team requests blocked | 30 / 30 | 30 / 30 |
-| PII leaks in output | **0** | 0 |
+| Metric | Multi-stage, clean | Multi-stage, hard | Single-stage, clean | Single-stage, hard |
+|---|---|---|---|---|
+| Root-cause accuracy | 1.00 | 1.00 | 0.10 | 0.20 |
+| Top driver identified | 1.00 | 1.00 | 1.00 | 1.00 |
+| Retrieval hit@1 / hit@3 | 1.00 / 1.00 | 1.00 / 1.00 | 0.10 / 0.37 | 0.20 / 0.30 |
+| MRR | 1.00 | 1.00 | 0.21 | 0.24 |
+| Total $/day error vs injected (median) | 0.9% | 1.5% | 0.9% | 1.5% |
+| Latency p50 / p95 | ~8 ms / ~12 ms | ~9 ms / ~12 ms | ~8 ms / ~12 ms | ~9 ms / ~13 ms |
+| Role isolation violations / PII leaks | **0 / 0** | **0 / 0** | 0 / 0 | 0 / 0 |
+| Cross-team requests blocked | 30 / 30 | 20 / 20 | 30 / 30 | 20 / 20 |
 
-Read these numbers honestly: the scenarios are **synthetic** and the anomalies are clean step changes, so the
-multi-stage pipeline finds all of them. The useful signals are (a) the gap to the single-stage baseline, (b) the
-guardrail metrics, which must stay at zero, and (c) a regression test that fails the build if accuracy or guardrails drop.
-With a hosted LLM enabled, latency and cost per query are dominated by the model call and are reported per query by the
-same harness (`cost_per_query_usd`, priced from `LLM_PRICE_IN_PER_1M` / `LLM_PRICE_OUT_PER_1M`).
+Read these numbers honestly. The data is **synthetic**, and the hard tier scores 1.00 only *because* it was used to fix
+the analysis: before those changes it scored 0.60 on root cause and top driver. The ramps and the concurrent anomalies
+were never a problem (dollar-weighted ranking handles both). The other three kinds were: every **untagged** scenario was
+missed because team-scoped rows simply excluded the untagged cost (0/4); every **reverted spike** won the ranking because
+drivers were ranked by the mean $/day over the window, and a $1,000 one-day burst averages to more than a sustained
++$100/day (0/4); and the **seasonal** scenarios got the right driver but over-reported the total increase by a median
+47%, because a Mon-Fri window was compared with a flat 21-day baseline. The analysis now attributes untagged rows to the
+account's team and keeps them as their own driver, ranks by the *median* daily increase (sustained $/day) with the mean
+kept for reporting and transient drivers flagged, and compares each window day with the same weekday of the baseline
+when the scope has a weekly pattern. A tier can still be gamed by whoever writes both the scenarios and the fix, so the
+useful signals remain (a) the gap to the single-stage baseline, (b) the guardrail metrics, which must stay at zero, and
+(c) the per-tier regression gate (`--check`, also in the test suite): clean must stay at 1.00 and hard at or above 0.85,
+so a change that breaks one whole hard kind (4 scenarios) fails the build. With a hosted LLM enabled, latency and cost
+per query are dominated by the model call and are reported per query by the same harness (`cost_per_query_usd`, priced
+from `LLM_PRICE_IN_PER_1M` / `LLM_PRICE_OUT_PER_1M`).
 
 ## Quick start
 
@@ -90,13 +108,13 @@ git clone https://github.com/pritichaudhariii/aws-cost-investigation-assistant &
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[api,qdrant,dev]"
 
-costassist scenarios                                   # list the 30 built-in scenarios
-costassist investigate --scenario S01 --role engineer  # run one
+costassist scenarios                                   # list the 50 built-in scenarios (--tier clean|hard)
+costassist investigate --scenario S01 --role engineer  # run one; H04 is the untagged-resource scenario
 costassist investigate "Why did payments' costs rise last week?" --scenario S04 --role engineer --team mobile
 # -> access denied: engineers on 'mobile' cannot view cost data for 'payments'
 
 make test   # unit + integration tests
-make eval   # regenerate evaluation/results*.md
+make eval   # regenerate evaluation/results*.md (python -m evaluation.run_eval --tier hard --check for the gate)
 ```
 
 ### With Qdrant and an LLM
@@ -127,9 +145,11 @@ costassist investigate "Why did S3 spend go up in the last 10 days?" --cur my_cu
 
 ```
 costassist/
-  scenarios.py     synthetic CUR data + 30 labelled anomaly scenarios (with decoys)
+  scenarios.py     synthetic CUR data + 50 labelled scenarios: 30 clean step changes, 20 hard (ramps, concurrent,
+                   seasonal, untagged, reverted spike), all with decoys
   query.py         stage 1: question -> team, service hint, time window
-  analysis.py      stage 2: window vs baseline, drivers ranked by $/day and z-score, new-resource detection
+  analysis.py      stage 2: window vs (weekday-matched) baseline, drivers ranked by sustained $/day and z-score,
+                   new-resource and untagged-cost detection
   knowledge.py     markdown runbooks -> front matter + section chunks
   embeddings.py    hashing (offline) | sentence-transformers | OpenAI-compatible
   vectorstore.py   in-memory | Qdrant, same role/service filter semantics
@@ -144,7 +164,8 @@ tests/             unit, pipeline, guardrail, CLI, API and Qdrant integration te
 
 ## Limitations and next steps
 
-- Synthetic data. Next: replay real CUR exports and label past incidents to build a harder evaluation set.
+- Synthetic data, and the hard tier was written by the same person who fixed the analysis for it. Next: replay real
+  CUR exports and label past incidents so the evaluation stops being self-graded.
 - Stage 1 uses keyword rules; an LLM-based planner would handle vaguer questions ("why is our bill weird?").
 - Role and team come from request headers and must be set by an authenticating gateway (for example, derived from
   verified JWT claims), never by the client.
