@@ -80,7 +80,7 @@ class QdrantVectorStore:
 
     def upsert(self, chunks: list[Chunk], vectors: np.ndarray) -> None:
         points = []
-        for c, v in zip(chunks, vectors):
+        for c, v in zip(chunks, vectors, strict=False):
             pid = str(uuid.uuid5(uuid.NAMESPACE_URL, c.id))
             self._chunks[pid] = c
             payload = {"chunk_id": c.id, "doc_id": c.doc_id, "title": c.title, "section": c.section, "text": c.text,
