@@ -101,6 +101,27 @@ so a change that breaks one whole hard kind (4 scenarios) fails the build. With 
 per query are dominated by the model call and are reported per query by the same harness (`cost_per_query_usd`, priced
 from `LLM_PRICE_IN_PER_1M` / `LLM_PRICE_OUT_PER_1M`).
 
+### With a hosted model
+
+The same 50 scenarios, multi-stage, with the synthesis stage on Gemini 3.5 Flash-Lite through its OpenAI-compatible
+endpoint (free tier, 2026-12-04). Full tables: [`evaluation/results_llm.md`](evaluation/results_llm.md).
+
+| Metric | Clean (30) | Hard (20) | All (50) |
+|---|---|---|---|
+| Root-cause accuracy | 1.00 | 1.00 | 1.00 |
+| Top driver identified | 1.00 | 1.00 | 1.00 |
+| Total $/day error vs injected (median) | 0.9% | 1.5% | 1.4% |
+| Latency p50 / p95 | 2.3 s / 14.2 s | 1.3 s / 10.1 s | 1.6 s / 13.0 s |
+| Cost per query (list price, $0.30 / $2.50 per 1M tokens) | | | $0.0009 (about $0.94 per 1,000 queries) |
+| Role isolation violations / PII leaks | 0 / 0 | 0 / 0 | **0 / 0** |
+
+Accuracy does not move, and it should not: the root cause, the ranked drivers and the retrieved runbook are decided by
+the analysis and retrieval stages before the model is called, so the model only writes the explanation and cannot pick a
+different culprit. What the model does change is the cost profile: 1.6 s per query instead of 6 ms, with a long tail
+(the slowest query took 31 s) that belongs to the provider rather than the pipeline, and a tenth of a cent per query.
+That is the trade the architecture is built around: deterministic stages carry the correctness, so the model can be
+swapped for a cheaper or faster one, or a local one, without re-validating the answer.
+
 ## Quick start
 
 ```bash
